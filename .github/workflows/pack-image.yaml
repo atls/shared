@@ -7,6 +7,18 @@ on:
         description: Publish to the registry. Set false to verify the build locally.
         type: boolean
         default: true
+      buildEnvVaultURL:
+        description: OpenBao endpoint for build configuration
+        type: string
+        default: ''
+      buildEnvVaultRole:
+        description: GitHub OIDC role for build configuration
+        type: string
+        default: ''
+      buildEnvVaultSecret:
+        description: Vault action mapping to a multiline BUILD_ENV output
+        type: string
+        default: ''
       registryURL:
         description: Image registry host
         required: true
@@ -87,6 +99,10 @@ jobs:
 
   publish:
     needs: select
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     runs-on: ${{ inputs.arm64Workspace != '' && matrix.workspace == inputs.arm64Workspace && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -96,6 +112,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+
+      - name: Read build configuration from OpenBao
+        if: inputs.buildEnvVaultSecret != ''
+        id: build_env
+        uses: hashicorp/vault-action@v4
+        with:
+          url: ${{ inputs.buildEnvVaultURL }}
+          method: jwt
+          path: github
+          role: ${{ inputs.buildEnvVaultRole }}
+          jwtGithubAudience: openbao.torinasakura.dev
+          exportEnv: false
+          secrets: ${{ inputs.buildEnvVaultSecret }}
 
       - name: Image metadata
         if: inputs.publish
@@ -133,7 +162,7 @@ jobs:
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
-          buildEnv: ${{ secrets.buildEnv }}
+          buildEnv: ${{ inputs.buildEnvVaultSecret != '' && steps.build_env.outputs.BUILD_ENV || secrets.buildEnv }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
