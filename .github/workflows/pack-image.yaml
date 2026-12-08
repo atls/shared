@@ -164,16 +164,12 @@ jobs:
 
       - name: Verify image build
         if: '!inputs.publish'
+        uses: atls/shared/.github/actions/verify-image@master
+        with:
+          image: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
+          workspace: ${{ matrix.workspace }}
+          builder: ${{ inputs.builder }}
+          buildpack: ${{ inputs.buildpack }}
+          buildEnv: ${{ inputs.buildEnvVaultSecret != '' && steps.build_env.outputs.BUILD_ENV || secrets.buildEnv }}
         env:
-          IMAGE: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
-          WORKSPACE: ${{ matrix.workspace }}
-          BUILDER: ${{ inputs.builder }}
-          BUILDPACK: ${{ inputs.buildpack }}
           SKILLS_NPM_TOKEN: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
-        run: |
-          pack build "$IMAGE" \
-            --builder "$BUILDER" \
-            --buildpack "$BUILDPACK" \
-            --env "WORKSPACE=$WORKSPACE" \
-            --env SKILLS_NPM_TOKEN \
-            --trust-builder

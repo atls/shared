@@ -1,0 +1,21 @@
+name: Verify workspace image
+description: Build an image locally with optional build configuration
+inputs:
+  image:
+    required: true
+    description: Local image name
+  workspace:
+    required: true
+    description: Yarn workspace
+  builder:
+    required: true
+    description: Pack builder
+  buildpack:
+    required: true
+    description: Pack buildpack
+  buildEnv:
+    required: false
+    description: Multiline build configuration
+runs:
+  using: node24
+  main: verify.mjs
