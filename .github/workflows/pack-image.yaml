@@ -3,6 +3,34 @@ name: Pack image
 on:
   workflow_call:
     inputs:
+      targets:
+        description: JSON image targets with workspace, imageName, pathsInclude and pathsExclude; enables release mode
+        type: string
+        default: ''
+      base:
+        description: Optional exact comparison SHA for an explicit initial release
+        type: string
+        default: ''
+      releaseType:
+        description: Explicit Buildpacks release type
+        type: string
+        default: ''
+      releaseVersion:
+        description: Exact release version
+        type: string
+        default: ''
+      stableLatest:
+        description: Opt in to latest for a stable release
+        type: boolean
+        default: false
+      trustedPushActors:
+        description: JSON array of allowed GitHub App bot logins
+        type: string
+        default: '[]'
+      verifyCommand:
+        description: Consumer verification command; receives the complete candidate set in RELEASES
+        type: string
+        default: ''
       publish:
         description: Publish to the registry. Set false to verify the build locally.
         type: boolean
@@ -60,12 +88,22 @@ on:
       buildEnv:
         required: false
         description: Build-time variables passed only to Pack
+    outputs:
+      releases:
+        description: Confirmed exact releases and channel updates
+        value: ${{ jobs.release.outputs.releases }}
+
+concurrency:
+  group: pack-images-${{ github.repository }}
+  queue: max
+  cancel-in-progress: false
 
 jobs:
   select:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
+      accepted: ${{ steps.accept.outputs.accepted }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -77,16 +115,29 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Select image targets
-        id: targets
-        uses: atls/buildpacks/buildpacks/image-targets@buildpack-root-1.2.1
+      - name: Accept release revision
+        if: inputs.targets != ''
+        id: accept
+        uses: atls/shared/.github/actions/images/accept@master
         with:
-          base: ${{ github.event.before }}
+          trustedPushActors: ${{ inputs.trustedPushActors }}
+          publish: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Select image targets
+        if: inputs.targets == '' || steps.accept.outputs.accepted == 'true'
+        id: targets
+        uses: atls/buildpacks/buildpacks/image-targets@buildpack-root-1.3.0
+        with:
+          base: ${{ inputs.base || steps.accept.outputs.base || github.event.before }}
+          targets: ${{ inputs.targets }}
           include: ${{ inputs.include }}
           exclude: ${{ inputs.exclude }}
 
   publish:
     needs: select
+    if: needs.select.outputs.matrix != '' && needs.select.outputs.matrix != '[]'
     runs-on: ${{ inputs.arm64Workspace != '' && matrix.workspace == inputs.arm64Workspace && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -98,7 +149,7 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Image metadata
-        if: inputs.publish
+        if: inputs.publish && inputs.targets == ''
         id: metadata
         uses: docker/metadata-action@v6.2.0
         with:
@@ -119,14 +170,17 @@ jobs:
           username: ${{ inputs.registryUser }}
           password: ${{ secrets.registryKey }}
 
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4.0.0
+
       - name: Setup Pack
         uses: buildpacks/github-actions/setup-pack@v6.1.1
         with:
           pack-version: 0.40.9
 
       - name: Build and publish
-        if: inputs.publish
-        uses: atls/buildpacks/buildpacks/publish-image@buildpack-root-1.2.0
+        if: inputs.publish && inputs.targets == ''
+        uses: atls/buildpacks/buildpacks/publish-image@buildpack-root-1.3.0
         with:
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           latestImage: ${{ fromJSON(steps.metadata.outputs.json).tags[1] }}
@@ -152,3 +206,88 @@ jobs:
             --env "WORKSPACE=$WORKSPACE" \
             --env SKILLS_NPM_TOKEN \
             --trust-builder
+
+      - name: Build release candidate
+        if: inputs.publish && inputs.targets != ''
+        id: candidate
+        uses: atls/buildpacks/buildpacks/publish-image@buildpack-root-1.3.0
+        with:
+          repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
+          releaseType: ${{ inputs.releaseType }}
+          releaseVersion: ${{ inputs.releaseVersion }}
+          stableLatest: ${{ inputs.stableLatest }}
+          workspace: ${{ matrix.workspace }}
+          builder: ${{ inputs.builder }}
+          buildpack: ${{ inputs.buildpack }}
+          buildEnv: ${{ secrets.buildEnv }}
+        env:
+          SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify release candidate
+        if: inputs.publish && inputs.targets != ''
+        uses: atls/shared/.github/actions/images/candidate@master
+        with:
+          release: ${{ steps.candidate.outputs.release }}
+          workspace: ${{ matrix.workspace }}
+
+      - name: Store verified candidate
+        if: inputs.publish && inputs.targets != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-release-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/image-release/release.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  release:
+    needs: [select, publish]
+    if: inputs.publish && inputs.targets != '' && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      releases: ${{ steps.release.outputs.releases }}
+    steps:
+      - name: Download verified candidates
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-release-*
+          path: ${{ runner.temp }}/image-releases
+
+      - name: Collect complete image set
+        id: candidates
+        uses: atls/shared/.github/actions/images/collect@master
+        with:
+          matrix: ${{ needs.select.outputs.matrix }}
+          directory: ${{ runner.temp }}/image-releases
+
+      - name: Login to registry
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ${{ inputs.registryURL }}
+          username: ${{ inputs.registryUser }}
+          password: ${{ secrets.registryKey }}
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4.0.0
+
+      - name: Checkout consumer verification
+        if: inputs.verifyCommand != ''
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup verification runtime
+        if: inputs.verifyCommand != ''
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Verify selected image set
+        if: inputs.verifyCommand != ''
+        run: ${{ inputs.verifyCommand }}
+        env:
+          RELEASES: ${{ steps.candidates.outputs.releases }}
+
+      - name: Promote verified image set
+        id: release
+        uses: atls/buildpacks/buildpacks/release-images@buildpack-root-1.3.0
+        with:
+          releases: ${{ steps.candidates.outputs.releases }}
