@@ -1,0 +1,12 @@
+name: Verify image candidate
+description: Verify the candidate architecture and persist its digest for set promotion
+inputs:
+  release:
+    description: Opaque Buildpacks candidate release record
+    required: true
+  workspace:
+    description: Selected workspace
+    required: true
+runs:
+  using: node24
+  main: index.mjs
