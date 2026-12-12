@@ -1,0 +1,17 @@
+name: Accept image revision
+description: Accept a merged revision or an explicitly trusted automation push
+inputs:
+  publish:
+    description: Apply publication acceptance only to publishing runs
+    default: 'true'
+  trustedPushActors:
+    description: JSON array of allowed GitHub App bot logins
+    default: '[]'
+outputs:
+  accepted:
+    description: Whether this revision needs publication
+  base:
+    description: Exact comparison revision
+runs:
+  using: node24
+  main: index.mjs
