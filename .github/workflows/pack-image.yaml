@@ -78,6 +78,10 @@ on:
         default: ghcr.io/atls/buildpack-yarn-workspace:24
         required: false
         type: string
+      lifecycleImage:
+        description: Optional lifecycle image for Pack's phased build
+        required: false
+        type: string
     secrets:
       registryKey:
         required: false
@@ -178,9 +182,15 @@ jobs:
         with:
           pack-version: 0.40.9
 
+      - name: Configure Pack lifecycle
+        if: inputs.lifecycleImage != ''
+        env:
+          LIFECYCLE_IMAGE: ${{ inputs.lifecycleImage }}
+        run: pack config lifecycle-image "$LIFECYCLE_IMAGE"
+
       - name: Build and publish
         if: inputs.publish && inputs.targets == ''
-        uses: atls/buildpacks/buildpacks/publish-image@buildpack-root-1.3.0
+        uses: atls/buildpacks/images@c0f796d9435c3ddc6195fb95828a18b42c3f02e2
         with:
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           latestImage: ${{ fromJSON(steps.metadata.outputs.json).tags[1] }}
@@ -198,19 +208,39 @@ jobs:
           WORKSPACE: ${{ matrix.workspace }}
           BUILDER: ${{ inputs.builder }}
           BUILDPACK: ${{ inputs.buildpack }}
+          BUILD_ENV: ${{ secrets.buildEnv }}
           SKILLS_NPM_TOKEN: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
         run: |
+          build_args=()
+          if [[ -n "$BUILD_ENV" ]]; then
+            env_file="$(mktemp)"
+            trap 'rm -f "$env_file"' EXIT
+            printf '%s\n' "$BUILD_ENV" > "$env_file"
+            build_args+=(--env-file "$env_file")
+          fi
+          unset BUILD_ENV
+
           pack build "$IMAGE" \
             --builder "$BUILDER" \
             --buildpack "$BUILDPACK" \
             --env "WORKSPACE=$WORKSPACE" \
             --env SKILLS_NPM_TOKEN \
-            --trust-builder
+            --trust-builder \
+            "${build_args[@]}"
+
+      - name: Assert requested tool in the PR image
+        if: '!inputs.publish'
+        env:
+          IMAGE: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
+        run: |
+          test "$(uname -m)" = x86_64
+          docker run --rm --entrypoint htop "$IMAGE" --version
+          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = 1000
 
       - name: Build release candidate
         if: inputs.publish && inputs.targets != ''
         id: candidate
-        uses: atls/buildpacks/buildpacks/publish-image@buildpack-root-1.3.0
+        uses: atls/buildpacks/images@c0f796d9435c3ddc6195fb95828a18b42c3f02e2
         with:
           repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
           releaseType: ${{ inputs.releaseType }}
