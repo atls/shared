@@ -190,7 +190,7 @@ jobs:
 
       - name: Build and publish
         if: inputs.publish && inputs.targets == ''
-        uses: atls/buildpacks/images@c0f796d9435c3ddc6195fb95828a18b42c3f02e2
+        uses: atls/buildpacks/images@e346cea33c196566008d6cde41a74497a230998c
         with:
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           latestImage: ${{ fromJSON(steps.metadata.outputs.json).tags[1] }}
@@ -240,7 +240,7 @@ jobs:
       - name: Build release candidate
         if: inputs.publish && inputs.targets != ''
         id: candidate
-        uses: atls/buildpacks/images@c0f796d9435c3ddc6195fb95828a18b42c3f02e2
+        uses: atls/buildpacks/images@e346cea33c196566008d6cde41a74497a230998c
         with:
           repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
           releaseType: ${{ inputs.releaseType }}
