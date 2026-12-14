@@ -70,12 +70,12 @@ on:
         type: string
       builder:
         description: Pack builder image
-        default: ghcr.io/atls/builder-base:24
+        default: ghcr.io/atls/builder-base:24-2.0.0
         required: false
         type: string
       buildpack:
         description: Pack buildpack image
-        default: ghcr.io/atls/buildpack-yarn-workspace:24
+        default: ghcr.io/atls/buildpack-yarn-workspace:2.0.0
         required: false
         type: string
       lifecycleImage:
@@ -114,11 +114,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7.1.0
-        with:
-          node-version: '24'
-
       - name: Accept release revision
         if: inputs.targets != ''
         id: accept
@@ -132,8 +127,9 @@ jobs:
       - name: Select image targets
         if: inputs.targets == '' || steps.accept.outputs.accepted == 'true'
         id: targets
-        uses: atls/buildpacks/buildpacks/image-targets@buildpack-root-1.3.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.0
         with:
+          operation: select
           base: ${{ inputs.base || steps.accept.outputs.base || github.event.before }}
           targets: ${{ inputs.targets }}
           include: ${{ inputs.include }}
@@ -190,58 +186,43 @@ jobs:
 
       - name: Build and publish
         if: inputs.publish && inputs.targets == ''
-        uses: atls/buildpacks/images@e346cea33c196566008d6cde41a74497a230998c
+        uses: atls/buildpacks/images@buildpack-root-2.0.0
         with:
+          operation: build
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           latestImage: ${{ fromJSON(steps.metadata.outputs.json).tags[1] }}
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
+          trustExtraBuildpacks: &trust-yarn ${{ inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.0' && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
           buildEnv: ${{ secrets.buildEnv }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify image build
         if: '!inputs.publish'
+        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        with:
+          operation: build
+          image: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
+          workspace: ${{ matrix.workspace }}
+          builder: ${{ inputs.builder }}
+          buildpack: ${{ inputs.buildpack }}
+          trustExtraBuildpacks: *trust-yarn
+          publish: 'false'
+          buildEnv: ${{
+            ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+            && secrets.buildEnv || '' }}
         env:
-          IMAGE: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
-          WORKSPACE: ${{ matrix.workspace }}
-          BUILDER: ${{ inputs.builder }}
-          BUILDPACK: ${{ inputs.buildpack }}
-          BUILD_ENV: ${{ secrets.buildEnv }}
           SKILLS_NPM_TOKEN: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
-        run: |
-          build_args=()
-          if [[ -n "$BUILD_ENV" ]]; then
-            env_file="$(mktemp)"
-            trap 'rm -f "$env_file"' EXIT
-            printf '%s\n' "$BUILD_ENV" > "$env_file"
-            build_args+=(--env-file "$env_file")
-          fi
-          unset BUILD_ENV
-
-          pack build "$IMAGE" \
-            --builder "$BUILDER" \
-            --buildpack "$BUILDPACK" \
-            --env "WORKSPACE=$WORKSPACE" \
-            --env SKILLS_NPM_TOKEN \
-            --trust-builder \
-            "${build_args[@]}"
-
-      - name: Assert requested tool in the PR image
-        if: '!inputs.publish'
-        env:
-          IMAGE: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
-        run: |
-          test "$(uname -m)" = x86_64
-          docker run --rm --entrypoint htop "$IMAGE" --version
-          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = 1000
 
       - name: Build release candidate
         if: inputs.publish && inputs.targets != ''
         id: candidate
-        uses: atls/buildpacks/images@e346cea33c196566008d6cde41a74497a230998c
+        uses: atls/buildpacks/images@buildpack-root-2.0.0
         with:
+          operation: build
           repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
           releaseType: ${{ inputs.releaseType }}
           releaseVersion: ${{ inputs.releaseVersion }}
@@ -249,6 +230,7 @@ jobs:
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
+          trustExtraBuildpacks: *trust-yarn
           buildEnv: ${{ secrets.buildEnv }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -318,6 +300,7 @@ jobs:
 
       - name: Promote verified image set
         id: release
-        uses: atls/buildpacks/buildpacks/release-images@buildpack-root-1.3.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.0
         with:
+          operation: release
           releases: ${{ steps.candidates.outputs.releases }}
