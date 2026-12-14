@@ -54,6 +54,27 @@ on:
         default: false
         required: false
         type: boolean
+      expectedVersion:
+        description: Version the GitHub release must match before publishing
+        default: ''
+        type: string
+      expectedGitHead:
+        description: Git commit the GitHub release must match before publishing
+        default: ''
+        type: string
+    outputs:
+      version:
+        description: Calculated next release version
+        value: ${{ jobs.release.outputs.version }}
+      channel:
+        description: Calculated next release channel
+        value: ${{ jobs.release.outputs.channel }}
+      gitHead:
+        description: Commit of the calculated release
+        value: ${{ jobs.release.outputs.gitHead }}
+      lastReleaseGitHead:
+        description: Commit of the previous release
+        value: ${{ jobs.release.outputs.lastReleaseGitHead }}
     secrets:
       appPrivateKey:
         required: true
@@ -64,6 +85,11 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.semantic.outputs.new_release_version }}
+      channel: ${{ steps.semantic.outputs.new_release_channel }}
+      gitHead: ${{ steps.semantic.outputs.new_release_git_head }}
+      lastReleaseGitHead: ${{ steps.semantic.outputs.last_release_git_head }}
     steps:
       - name: Create GitHub App token
         uses: actions/create-github-app-token@v3.2.0
@@ -112,6 +138,7 @@ jobs:
           NPM_TOKEN: ${{ secrets.npmAuthToken }}
 
       - name: Publish GitHub release
+        id: semantic
         if: inputs.mode == 'github'
         uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
@@ -125,3 +152,17 @@ jobs:
             @semantic-release/github@12.0.9
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          SEMANTIC_RELEASE_DRY_RUN: ${{ inputs.dryRun }}
+          SEMANTIC_RELEASE_EXPECTED_VERSION: ${{ inputs.expectedVersion }}
+          SEMANTIC_RELEASE_EXPECTED_GIT_HEAD: ${{ inputs.expectedGitHead }}
+
+      - name: Confirm the planned GitHub release
+        if: inputs.mode == 'github' && !inputs.dryRun && inputs.expectedVersion != ''
+        env:
+          EXPECTED_VERSION: ${{ inputs.expectedVersion }}
+          EXPECTED_GIT_HEAD: ${{ inputs.expectedGitHead }}
+          RELEASED_VERSION: ${{ steps.semantic.outputs.new_release_version }}
+          RELEASED_GIT_HEAD: ${{ steps.semantic.outputs.new_release_git_head }}
+        run: |
+          test "$RELEASED_VERSION" = "$EXPECTED_VERSION"
+          test "$RELEASED_GIT_HEAD" = "$EXPECTED_GIT_HEAD"
