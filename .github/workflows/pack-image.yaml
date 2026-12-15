@@ -70,12 +70,12 @@ on:
         type: string
       builder:
         description: Pack builder image
-        default: ghcr.io/atls/builder-base:24-2.0.0
+        default: ghcr.io/atls/builder-base:24-2.0.1
         required: false
         type: string
       buildpack:
         description: Pack buildpack image
-        default: ghcr.io/atls/buildpack-yarn-workspace:2.0.0
+        default: ghcr.io/atls/buildpack-yarn-workspace:2.0.1
         required: false
         type: string
       lifecycleImage:
@@ -127,7 +127,7 @@ jobs:
       - name: Select image targets
         if: inputs.targets == '' || steps.accept.outputs.accepted == 'true'
         id: targets
-        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.1
         with:
           operation: select
           base: ${{ inputs.base || steps.accept.outputs.base || github.event.before }}
@@ -186,7 +186,7 @@ jobs:
 
       - name: Build and publish
         if: inputs.publish && inputs.targets == ''
-        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.1
         with:
           operation: build
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
@@ -194,14 +194,14 @@ jobs:
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
-          trustExtraBuildpacks: &trust-yarn ${{ inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.0' && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
+          trustExtraBuildpacks: &trust-yarn ${{ inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.1' && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
           buildEnv: ${{ secrets.buildEnv }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify image build
         if: '!inputs.publish'
-        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.1
         with:
           operation: build
           image: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
@@ -220,7 +220,7 @@ jobs:
       - name: Build release candidate
         if: inputs.publish && inputs.targets != ''
         id: candidate
-        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.1
         with:
           operation: build
           repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
@@ -300,7 +300,7 @@ jobs:
 
       - name: Promote verified image set
         id: release
-        uses: atls/buildpacks/images@buildpack-root-2.0.0
+        uses: atls/buildpacks/images@buildpack-root-2.0.1
         with:
           operation: release
           releases: ${{ steps.candidates.outputs.releases }}
