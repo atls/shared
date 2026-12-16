@@ -74,12 +74,12 @@ on:
         type: string
       builder:
         description: Pack builder image
-        default: ghcr.io/atls/builder-base:24-2.0.1
+        default: ghcr.io/atls/builder-base:24-latest
         required: false
         type: string
       buildpack:
         description: Pack buildpack image
-        default: ghcr.io/atls/buildpack-yarn-workspace:2.0.1
+        default: ghcr.io/atls/buildpack-yarn-workspace:latest
         required: false
         type: string
       lifecycleImage:
@@ -131,7 +131,7 @@ jobs:
       - name: Select image targets
         if: inputs.targets == '' || steps.accept.outputs.accepted == 'true'
         id: targets
-        uses: atls/buildpacks/images@buildpack-root-2.1.0
+        uses: atls/buildpacks/images@latest
         with:
           operation: select
           selection: ${{ inputs.selection }}
@@ -152,6 +152,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+
+      - name: Resolve application revision
+        id: application
+        run: |
+          revision="$(git rev-parse HEAD)"
+          test "$revision" = "$GITHUB_SHA"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: Image metadata
         if: inputs.publish && inputs.targets == ''
@@ -191,7 +198,7 @@ jobs:
 
       - name: Build and publish
         if: inputs.publish && inputs.targets == ''
-        uses: atls/buildpacks/images@buildpack-root-2.0.1
+        uses: atls/buildpacks/images@latest
         with:
           operation: build
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
@@ -199,20 +206,27 @@ jobs:
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
-          trustExtraBuildpacks: &trust-yarn ${{ inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.1' && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
+          source: ${{ github.server_url }}/${{ github.repository }}
+          revision: ${{ steps.application.outputs.revision }}
+          trustExtraBuildpacks: &trust-yarn ${{
+            (inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:latest'
+            || inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.1')
+            && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
           buildEnv: ${{ secrets.buildEnv }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify image build
         if: '!inputs.publish'
-        uses: atls/buildpacks/images@buildpack-root-2.0.1
+        uses: atls/buildpacks/images@latest
         with:
           operation: build
           image: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
+          source: ${{ github.server_url }}/${{ github.repository }}
+          revision: ${{ steps.application.outputs.revision }}
           trustExtraBuildpacks: *trust-yarn
           publish: 'false'
           buildEnv: ${{
@@ -225,7 +239,7 @@ jobs:
       - name: Build release candidate
         if: inputs.publish && inputs.targets != ''
         id: candidate
-        uses: atls/buildpacks/images@buildpack-root-2.0.1
+        uses: atls/buildpacks/images@latest
         with:
           operation: build
           repository: ${{ inputs.registryURL }}/${{ secrets.project != '' && secrets.project || inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}
@@ -235,6 +249,8 @@ jobs:
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
+          source: ${{ github.server_url }}/${{ github.repository }}
+          revision: ${{ steps.application.outputs.revision }}
           trustExtraBuildpacks: *trust-yarn
           buildEnv: ${{ secrets.buildEnv }}
         env:
@@ -305,7 +321,7 @@ jobs:
 
       - name: Promote verified image set
         id: release
-        uses: atls/buildpacks/images@buildpack-root-2.0.1
+        uses: atls/buildpacks/images@latest
         with:
           operation: release
           releases: ${{ steps.candidates.outputs.releases }}
