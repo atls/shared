@@ -11,26 +11,30 @@ on:
         description: Public URL of the deployed application
         type: string
         default: ''
+      componentPath:
+        description: GitOps directory changed by a default-branch push in this repository, instead of an image
+        type: string
+        default: ''
       revision:
         description: Full source SHA confirmed by the image publisher
         type: string
-        required: true
+        default: ''
       image:
         description: Final image reference pinned by digest
         type: string
-        required: true
+        default: ''
       infrastructure:
         description: Owner and repository of the GitOps commit
         type: string
-        required: true
+        default: ''
       manifest:
         description: Path to the accepted Kubernetes Deployment manifest in GitOps
         type: string
-        required: true
+        default: ''
       workload:
         description: Name of the Deployment in the manifest
         type: string
-        required: true
+        default: ''
       gitopsRef:
         description: Branch watched by Flux
         type: string
@@ -38,7 +42,7 @@ on:
       gitopsRevision:
         description: Full SHA of the accepted GitOps change for this image
         type: string
-        required: true
+        default: ''
       fluxActor:
         description: GitHub login that publishes Flux commit statuses
         type: string
@@ -67,9 +71,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GITOPS: ${{ inputs.infrastructure }}
-  BRANCH: ${{ inputs.gitopsRef }}
-  REVISION: ${{ inputs.gitopsRevision }}
+  COMPONENT: ${{ inputs.componentPath }}
+  GITOPS: ${{ inputs.componentPath && github.repository || inputs.infrastructure }}
+  BRANCH: ${{ inputs.componentPath && github.event.repository.default_branch || inputs.gitopsRef }}
+  REVISION: ${{ inputs.componentPath && github.sha || inputs.gitopsRevision }}
   MANIFEST: ${{ inputs.manifest }}
   WORKLOAD: ${{ inputs.workload }}
   TARGET: ${{ inputs.environment }}
@@ -80,32 +85,78 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       duplicate: ${{ steps.history.outputs.duplicate }}
+      change: ${{ steps.directory.outputs.change }}
     steps:
+      - name: Validate the GitOps directory call
+        if: inputs.componentPath != ''
+        env:
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          IMAGE_INPUTS: ${{ inputs.image || inputs.infrastructure || inputs.manifest || inputs.workload || inputs.revision || inputs.gitopsRevision }}
+          CROSS_REPOSITORY: ${{ secrets.infrastructureToken != '' }}
+        run: |
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "$DEFAULT_REF"
+          test "$CROSS_REPOSITORY" = false
+          test -z "$IMAGE_INPUTS"
+          [[ "$COMPONENT" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*$ ]]
+
+      - uses: actions/checkout@v7.0.1
+        if: inputs.componentPath != ''
+        with:
+          fetch-depth: 0
+          sparse-checkout: ${{ inputs.componentPath }}
+          persist-credentials: false
+
+      - name: Identify the directory change across the entire push
+        if: inputs.componentPath != ''
+        id: directory
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git cat-file -t "$REVISION:$COMPONENT")" = tree
+          paths=$(git diff --name-only --no-renames "$BEFORE" "$REVISION" -- "$COMPONENT")
+          if [[ -z "$paths" ]]; then exit 0; fi
+          change=$(gh api "repos/$GITOPS/commits?sha=$REVISION&path=$COMPONENT&per_page=1" --jq '.[0].sha')
+          [[ "$change" =~ ^[0-9a-f]{40}$ ]]
+          echo "change=$change" >> "$GITHUB_OUTPUT"
+
       - name: Verify the source and GitOps revisions
         env:
           GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
           SOURCE: ${{ inputs.revision }}
           RUNTIME: ${{ inputs.runtimeContext }}
           ACTOR: ${{ inputs.fluxActor }}
+        shell: bash
         run: |
-          test "$SOURCE" = "$GITHUB_SHA"
           [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
           [[ "$GITOPS" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
-          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
           test -n "$TARGET"
           test -n "$RUNTIME"
           test -n "$ACTOR"
           gh api "repos/$GITOPS/compare/$REVISION...$BRANCH?per_page=1" |
             jq -e '.status == "identical" or .status == "ahead"'
+          if [[ -n "$COMPONENT" ]]; then exit 0; fi
+          test "$SOURCE" = "$GITHUB_SHA"
+          test -n "$MANIFEST"
+          test -n "$WORKLOAD"
+          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$REVISION" |
             yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
               select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
               .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
 
       - name: Verify the current component
+        if: inputs.componentPath == '' || steps.directory.outputs.change != ''
         env:
           GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          CHANGE: ${{ steps.directory.outputs.change }}
+        shell: bash
         run: &verify-current |
+          if [[ -n "$COMPONENT" ]]; then
+            test "$(gh api "repos/$GITOPS/commits?sha=$BRANCH&path=$COMPONENT&per_page=1" --jq '.[0].sha')" = "$CHANGE"
+            exit 0
+          fi
           gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$BRANCH" |
             yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
               select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
@@ -130,7 +181,7 @@ jobs:
             jq -r '.[0] | select(.state == "success") |
               .log_url | capture("/actions/runs/[0-9]+/job/(?<id>[0-9]+)$") | "job=\(.id)"' >> "$GITHUB_OUTPUT"
 
-      - name: Compare the last successful image
+      - name: Compare the last successful component
         if: steps.status.outputs.job != ''
         id: history
         env:
@@ -138,12 +189,14 @@ jobs:
           JOB: ${{ steps.status.outputs.job }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$JOB" |
-            jq -r '"duplicate=\(.name | endswith(env.IMAGE))"' >> "$GITHUB_OUTPUT"
+            jq -r '"duplicate=\(.name | endswith(" / " + (if env.COMPONENT == "" then env.IMAGE else env.COMPONENT end)))"' >> "$GITHUB_OUTPUT"
 
   deploy:
     needs: verify
-    if: needs.verify.outputs.duplicate != 'true' && github.run_attempt == 1
-    name: Deploy ${{ inputs.environment }} / ${{ inputs.image }}
+    if: >-
+      needs.verify.outputs.duplicate != 'true' && github.run_attempt == 1 &&
+      (inputs.componentPath == '' || needs.verify.outputs.change != '')
+    name: Deploy ${{ inputs.environment }} / ${{ inputs.componentPath || inputs.image }}
     runs-on: ubuntu-latest
     environment:
       name: ${{ inputs.environment }}
@@ -156,6 +209,7 @@ jobs:
           ACTOR: ${{ inputs.fluxActor }}
           RUNTIME: ${{ inputs.runtimeContext }}
           MIGRATION: ${{ inputs.migrationContext }}
+          CHANGE: ${{ needs.verify.outputs.change }}
         with:
           timeout_seconds: 45
           max_attempts: 600
@@ -167,10 +221,14 @@ jobs:
             current=$(gh api "repos/$GITOPS/git/ref/heads/$BRANCH" --jq .object.sha)
             gh api "repos/$GITOPS/compare/$REVISION...$current?per_page=1" |
               jq -e '.status == "identical" or .status == "ahead"'
-            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$current" |
-              yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
-                select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
-                .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
+            if [[ -n "$COMPONENT" ]]; then
+              test "$(gh api "repos/$GITOPS/commits?sha=$current&path=$COMPONENT&per_page=1" --jq '.[0].sha')" = "$CHANGE"
+            else
+              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$current" |
+                yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
+                  select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
+                  .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
+            fi
             gh api --paginate --slurp "repos/$GITOPS/commits/$current/statuses?per_page=100" |
               jq -er --arg actor "$ACTOR" --arg runtime "$RUNTIME" --arg migration "$MIGRATION" '
                 ([$runtime, $migration] | map(select(length > 0)) | unique) as $contexts |
@@ -184,4 +242,6 @@ jobs:
       - name: Confirm that the release is still current
         env:
           GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          CHANGE: ${{ needs.verify.outputs.change }}
+        shell: bash
         run: *verify-current
