@@ -1,0 +1,187 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Product environment including the component name
+        type: string
+        required: true
+      url:
+        description: Public URL of the deployed application
+        type: string
+        default: ''
+      revision:
+        description: Full source SHA confirmed by the image publisher
+        type: string
+        required: true
+      image:
+        description: Final image reference pinned by digest
+        type: string
+        required: true
+      infrastructure:
+        description: Owner and repository of the GitOps commit
+        type: string
+        required: true
+      manifest:
+        description: Path to the accepted Kubernetes Deployment manifest in GitOps
+        type: string
+        required: true
+      workload:
+        description: Name of the Deployment in the manifest
+        type: string
+        required: true
+      gitopsRef:
+        description: Branch watched by Flux
+        type: string
+        default: master
+      gitopsRevision:
+        description: Full SHA of the accepted GitOps change for this image
+        type: string
+        required: true
+      fluxActor:
+        description: GitHub login that publishes Flux commit statuses
+        type: string
+        required: true
+      runtimeContext:
+        description: Exact Flux context for application readiness
+        type: string
+        required: true
+      migrationContext:
+        description: Exact prerequisite migration context, if applicable
+        type: string
+        default: ''
+    secrets:
+      infrastructureToken:
+        description: Read-only access to GitOps contents and commit statuses for cross-repository calls
+        required: false
+
+permissions:
+  contents: read
+  deployments: read
+  actions: read
+  statuses: read
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  GITOPS: ${{ inputs.infrastructure }}
+  BRANCH: ${{ inputs.gitopsRef }}
+  REVISION: ${{ inputs.gitopsRevision }}
+  MANIFEST: ${{ inputs.manifest }}
+  WORKLOAD: ${{ inputs.workload }}
+  TARGET: ${{ inputs.environment }}
+  IMAGE: ${{ inputs.image }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      duplicate: ${{ steps.history.outputs.duplicate }}
+    steps:
+      - name: Verify the source and GitOps revisions
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          SOURCE: ${{ inputs.revision }}
+          RUNTIME: ${{ inputs.runtimeContext }}
+          ACTOR: ${{ inputs.fluxActor }}
+        run: |
+          test "$SOURCE" = "$GITHUB_SHA"
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITOPS" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
+          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
+          test -n "$TARGET"
+          test -n "$RUNTIME"
+          test -n "$ACTOR"
+          gh api "repos/$GITOPS/compare/$REVISION...$BRANCH?per_page=1" |
+            jq -e '.status == "identical" or .status == "ahead"'
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$REVISION" |
+            yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
+              select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
+              .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
+
+      - name: Verify the current component
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+        run: &verify-current |
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$BRANCH" |
+            yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
+              select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
+              .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
+
+      - name: Find the latest delivery in this environment
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method GET "repos/$GITHUB_REPOSITORY/deployments" -f environment="$TARGET" -F per_page=1 |
+            jq -r '.[0] | select(.sha == env.GITHUB_SHA) | "id=\(.id)"' >> "$GITHUB_OUTPUT"
+
+      - name: Identify the successful environment job
+        if: steps.previous.outputs.id != ''
+        id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT: ${{ steps.previous.outputs.id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT/statuses?per_page=1" |
+            jq -r '.[0] | select(.state == "success") |
+              .log_url | capture("/actions/runs/[0-9]+/job/(?<id>[0-9]+)$") | "job=\(.id)"' >> "$GITHUB_OUTPUT"
+
+      - name: Compare the last successful image
+        if: steps.status.outputs.job != ''
+        id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ steps.status.outputs.job }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$JOB" |
+            jq -r '"duplicate=\(.name | endswith(env.IMAGE))"' >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: verify
+    if: needs.verify.outputs.duplicate != 'true' && github.run_attempt == 1
+    name: Deploy ${{ inputs.environment }} / ${{ inputs.image }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    steps:
+      - name: Wait for the accepted Flux revision
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          ACTOR: ${{ inputs.fluxActor }}
+          RUNTIME: ${{ inputs.runtimeContext }}
+          MIGRATION: ${{ inputs.migrationContext }}
+        with:
+          timeout_seconds: 45
+          max_attempts: 600
+          retry_wait_seconds: 10
+          retry_on_exit_code: 75
+          warning_on_retry: false
+          command: |
+            set -eo pipefail
+            current=$(gh api "repos/$GITOPS/git/ref/heads/$BRANCH" --jq .object.sha)
+            gh api "repos/$GITOPS/compare/$REVISION...$current?per_page=1" |
+              jq -e '.status == "identical" or .status == "ahead"'
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITOPS/contents/$MANIFEST?ref=$current" |
+              yq -e 'select(.kind == "Deployment" and .metadata.name == strenv(WORKLOAD)) |
+                select(.metadata.labels."app.kubernetes.io/version" == strenv(GITHUB_SHA)) |
+                .spec.template.spec.containers[] | select(.image == strenv(IMAGE)) | .image' -
+            gh api --paginate --slurp "repos/$GITOPS/commits/$current/statuses?per_page=100" |
+              jq -er --arg actor "$ACTOR" --arg runtime "$RUNTIME" --arg migration "$MIGRATION" '
+                ([$runtime, $migration] | map(select(length > 0)) | unique) as $contexts |
+                add | map(select(.creator.login == $actor and (.context | IN($contexts[])))) |
+                group_by(.context) | map(max_by(.id)) |
+                if any(.state == "failure" or .state == "error") then
+                  "Flux rejected the revision\n" | halt_error(1)
+                elif length == ($contexts | length) and all(.state == "success" and .description == "reconciliation succeeded") then
+                  "Flux is ready"
+                else "Waiting for Flux\n" | halt_error(75) end'
+      - name: Confirm that the release is still current
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+        run: *verify-current
