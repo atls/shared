@@ -1,0 +1,136 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Product environment including the component name
+        type: string
+        required: true
+      url:
+        description: Public URL of the deployed application
+        type: string
+        default: ''
+      revision:
+        description: Full source SHA confirmed by the image publisher
+        type: string
+        required: true
+      image:
+        description: Final image reference pinned by digest
+        type: string
+        required: true
+      infrastructure:
+        description: Owner and repository of the GitOps commit
+        type: string
+        required: true
+      gitopsRef:
+        description: Branch watched by Flux
+        type: string
+        default: master
+      gitopsRevision:
+        description: Full SHA of the accepted GitOps change for this image
+        type: string
+        required: true
+      fluxActor:
+        description: GitHub login that publishes Flux commit statuses
+        type: string
+        required: true
+      runtimeContext:
+        description: Exact Flux context for application readiness
+        type: string
+        required: true
+      migrationContext:
+        description: Exact prerequisite migration context, if applicable
+        type: string
+        default: ''
+    secrets:
+      infrastructureToken:
+        description: Read-only access to GitOps contents and commit statuses for cross-repository calls
+        required: false
+
+permissions:
+  contents: read
+  checks: read
+  statuses: read
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  GITOPS: ${{ inputs.infrastructure }}
+  BRANCH: ${{ inputs.gitopsRef }}
+  REVISION: ${{ inputs.gitopsRevision }}
+  TARGET: ${{ inputs.environment }}
+  IMAGE: ${{ inputs.image }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.history.outputs.deploy }}
+    steps:
+      - name: Verify the source and GitOps revisions
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          SOURCE: ${{ inputs.revision }}
+          RUNTIME: ${{ inputs.runtimeContext }}
+          ACTOR: ${{ inputs.fluxActor }}
+        run: |
+          test "$SOURCE" = "$GITHUB_SHA"
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITOPS" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
+          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]]
+          test -n "$TARGET" && test -n "$RUNTIME" && test -n "$ACTOR"
+          test "$(gh api "repos/$GITOPS/git/ref/heads/$BRANCH" --jq .object.sha)" = "$REVISION"
+
+      - name: Skip an already confirmed delivery of this revision
+        id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=all&per_page=100" |
+            jq -r --arg key "Deploy $TARGET $IMAGE $REVISION" '
+              any(.[].check_runs[]; .app.slug == "github-actions" and
+                .conclusion == "success" and (.name == $key or (.name | endswith(" / " + $key)))) |
+              "deploy=\(not)"' >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: verify
+    if: needs.verify.outputs.deploy == 'true'
+    name: Deploy ${{ inputs.environment }} ${{ inputs.image }} ${{ inputs.gitopsRevision }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    steps:
+      - name: Wait for the accepted Flux revision
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+          ACTOR: ${{ inputs.fluxActor }}
+          RUNTIME: ${{ inputs.runtimeContext }}
+          MIGRATION: ${{ inputs.migrationContext }}
+        with:
+          timeout_seconds: 45
+          max_attempts: 600
+          retry_wait_seconds: 10
+          retry_on_exit_code: 75
+          warning_on_retry: false
+          command: |
+            set -eo pipefail
+            test "$(gh api "repos/$GITOPS/git/ref/heads/$BRANCH" --jq .object.sha)" = "$REVISION"
+            gh api --paginate --slurp "repos/$GITOPS/commits/$REVISION/statuses?per_page=100" |
+              jq -er --arg actor "$ACTOR" --arg runtime "$RUNTIME" --arg migration "$MIGRATION" '
+                ([$runtime, $migration] | map(select(length > 0)) | unique) as $contexts |
+                add | map(select(.creator.login == $actor and (.context | IN($contexts[])))) |
+                group_by(.context) | map(max_by(.id)) |
+                if any(.state == "failure" or .state == "error") then
+                  "Flux rejected the revision\n" | halt_error(1)
+                elif length == ($contexts | length) and all(.state == "success" and .description == "reconciliation succeeded") then
+                  "Flux is ready"
+                else "Waiting for Flux\n" | halt_error(75) end'
+      - name: Confirm that the release is still current
+        env:
+          GH_TOKEN: ${{ secrets.infrastructureToken || github.token }}
+        run: test "$(gh api "repos/$GITOPS/git/ref/heads/$BRANCH" --jq .object.sha)" = "$REVISION"
