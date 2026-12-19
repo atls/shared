@@ -3,6 +3,10 @@ name: Pack image
 on:
   workflow_call:
     inputs:
+      exportImages:
+        description: Return verified image references for ordinary pushes with a non-secret project
+        type: boolean
+        default: false
       targets:
         description: JSON image targets with workspace, imageName, pathsInclude and pathsExclude; enables release mode
         type: string
@@ -97,6 +101,9 @@ on:
         required: false
         description: Build-time variables passed only to Pack
     outputs:
+      images:
+        description: Published ordinary images with workspace, source, revision, platform and immutable image
+        value: ${{ jobs.published.outputs.images }}
       releases:
         description: Confirmed exact releases and channel updates
         value: ${{ jobs.release.outputs.releases }}
@@ -112,7 +119,15 @@ jobs:
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       accepted: ${{ steps.accept.outputs.accepted }}
+      artifactPrefix: ${{ steps.export.outputs.prefix }}
     steps:
+      - name: Isolate published images for this workflow call
+        if: inputs.publish && inputs.targets == '' && inputs.exportImages
+        id: export
+        run: |
+          id=$(uuidgen)
+          echo "prefix=published-image-$id" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
@@ -159,6 +174,15 @@ jobs:
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$GITHUB_SHA"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Require a public image reference for export
+        if: inputs.publish && inputs.targets == '' && inputs.exportImages
+        env:
+          SECRET_PROJECT: ${{ secrets.project != '' }}
+          PROJECT: ${{ inputs.project }}
+        run: |
+          test "$SECRET_PROJECT" = false
+          test -n "$PROJECT"
 
       - name: Image metadata
         if: inputs.publish && inputs.targets == ''
@@ -216,6 +240,38 @@ jobs:
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Confirm the published image
+        if: inputs.publish && inputs.targets == '' && inputs.exportImages
+        env:
+          REF: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
+          WORKSPACE: ${{ matrix.workspace }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          ARCH: ${{ inputs.arm64Workspace != '' && matrix.workspace == inputs.arm64Workspace && 'arm64' || 'amd64' }}
+        run: |
+          test "${REF##*:}" != latest
+          digest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' |
+            jq -er 'select(.manifests == null) | .digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          image="${REF%:*}@$digest"
+          docker buildx imagetools inspect "$image" --format '{{json .Image}}' |
+            jq -ce --arg image "$image" '
+              select(.config.Labels["org.opencontainers.image.source"] == env.SOURCE and
+                .config.Labels["org.opencontainers.image.revision"] == env.GITHUB_SHA) |
+              select(.os == "linux" and .architecture == env.ARCH) |
+              {workspace: env.WORKSPACE, release: {
+                workspace: env.WORKSPACE, source: env.SOURCE, revision: env.GITHUB_SHA,
+                image: $image, platform: (.os + "/" + .architecture)
+              }}' > "$RUNNER_TEMP/release.json"
+
+      - name: Store the published image reference
+        if: inputs.publish && inputs.targets == '' && inputs.exportImages
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.select.outputs.artifactPrefix }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
       - name: Verify image build
         if: '!inputs.publish'
         uses: atls/buildpacks/images@latest
@@ -272,6 +328,24 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+
+  published:
+    needs: [select, publish]
+    if: inputs.publish && inputs.targets == '' && inputs.exportImages && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.collect.outputs.releases }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ needs.select.outputs.artifactPrefix }}-*
+          path: ${{ runner.temp }}/published-images
+      - name: Collect the complete published set
+        id: collect
+        uses: atls/shared/.github/actions/images/collect@master
+        with:
+          matrix: ${{ needs.select.outputs.matrix }}
+          directory: ${{ runner.temp }}/published-images
 
   release:
     needs: [select, publish]
