@@ -24,6 +24,10 @@ on:
       migrationContext:
         description: Optional prerequisite migration status
         type: string
+      checkRetryCount:
+        description: Retries per Flux status after the initial check, using the action's ten-second interval
+        type: number
+        default: 5
       componentPath:
         description: Component selected by the GitOps caller
         type: string
@@ -57,6 +61,7 @@ jobs:
           repository: ${{ inputs.infrastructure || github.repository }}
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.migrationContext }}
+          check-retry-count: ${{ inputs.checkRetryCount }}
           token: ${{ secrets.infrastructureToken || github.token }}
 
       - name: Wait for Flux
@@ -65,4 +70,5 @@ jobs:
           repository: ${{ inputs.infrastructure || github.repository }}
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.runtimeContext }}
+          check-retry-count: ${{ inputs.checkRetryCount }}
           token: ${{ secrets.infrastructureToken || github.token }}
