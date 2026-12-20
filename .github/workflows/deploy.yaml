@@ -7,6 +7,10 @@ on:
         description: Product environment including the component name
         type: string
         required: true
+      recordDeployment:
+        description: Record a deployment when waiting for Flux
+        type: boolean
+        default: true
       url:
         description: Public URL of the deployed application
         type: string
@@ -39,7 +43,7 @@ on:
         type: string
     secrets:
       infrastructureToken:
-        description: Read commit statuses in a different private repository
+        description: Short-lived installation token scoped to reading statuses in the GitOps repository
         required: false
       infrastructureAppPrivateKey:
         description: GitHub App key used with infrastructureAppClientId
@@ -49,17 +53,18 @@ permissions:
   statuses: read
 
 concurrency:
-  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  group: ${{ inputs.recordDeployment && 'deploy' || 'verify' }}-${{ github.repository }}-${{ inputs.environment }}
   cancel-in-progress: false
 
 jobs:
   deploy:
+    if: inputs.recordDeployment
     name: Deploy ${{ inputs.componentPath || inputs.environment }}
     runs-on: ubuntu-latest
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}
-    steps:
+    steps: &wait-for-flux
       - name: Authorize reading ATLS Flux statuses
         if: inputs.infrastructure == 'atls/infrastructure' && inputs.infrastructureAppClientId != ''
         id: gitops-token
@@ -79,7 +84,7 @@ jobs:
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.migrationContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
-          token: ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || github.token }}
+          token: &status-token ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || ((inputs.infrastructure == '' || inputs.infrastructure == github.repository) && github.token) || '' }}
 
       - name: Wait for Flux
         uses: cloudposse/github-action-wait-commit-status@968fc17eddf4d9f4f2203edb4c72814a1d8bc650 # v0.2.2
@@ -88,4 +93,13 @@ jobs:
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.runtimeContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
-          token: ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || github.token }}
+          token: *status-token
+
+  verify:
+    if: ${{ !inputs.recordDeployment }}
+    name: Verify ${{ inputs.componentPath || inputs.environment }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
+    steps: *wait-for-flux
