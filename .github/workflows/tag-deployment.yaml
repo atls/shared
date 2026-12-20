@@ -1,0 +1,33 @@
+name: Tag published images
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: Final release records or ordinary images exported by Shared Pack
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    if: github.ref == 'refs/heads/master' && inputs.images != '' && inputs.images != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/workflows
+      - name: Bind the published digest to the application commit
+        env:
+          IMAGE: ${{ matrix.image.digest || matrix.image.image }}
+        run: |
+          test -f .github/workflows/deploy.yaml
+          [[ "$IMAGE" =~ (^|@)sha256:([a-f0-9]{64})$ ]]
+          git push origin "$GITHUB_SHA:refs/tags/deploy/${BASH_REMATCH[2]}"
