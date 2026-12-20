@@ -14,6 +14,9 @@ on:
       infrastructure:
         description: Repository receiving Flux statuses, defaults to the caller
         type: string
+      infrastructureAppClientId:
+        description: GitHub App client ID for reading Flux statuses in atls/infrastructure
+        type: string
       gitopsRevision:
         description: Commit watched by Flux, defaults to the caller commit
         type: string
@@ -38,6 +41,9 @@ on:
       infrastructureToken:
         description: Read commit statuses in a different private repository
         required: false
+      infrastructureAppPrivateKey:
+        description: GitHub App key used with infrastructureAppClientId
+        required: false
 
 permissions:
   statuses: read
@@ -54,6 +60,17 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}
     steps:
+      - name: Authorize reading ATLS Flux statuses
+        if: inputs.infrastructure == 'atls/infrastructure' && inputs.infrastructureAppClientId != ''
+        id: gitops-token
+        uses: actions/create-github-app-token@v3.2.0
+        with:
+          client-id: ${{ inputs.infrastructureAppClientId }}
+          private-key: ${{ secrets.infrastructureAppPrivateKey }}
+          owner: atls
+          repositories: infrastructure
+          permission-statuses: read
+
       - name: Wait for migrations
         if: inputs.migrationContext != ''
         uses: cloudposse/github-action-wait-commit-status@968fc17eddf4d9f4f2203edb4c72814a1d8bc650 # v0.2.2
@@ -62,7 +79,7 @@ jobs:
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.migrationContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
-          token: ${{ secrets.infrastructureToken || github.token }}
+          token: ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || github.token }}
 
       - name: Wait for Flux
         uses: cloudposse/github-action-wait-commit-status@968fc17eddf4d9f4f2203edb4c72814a1d8bc650 # v0.2.2
@@ -71,4 +88,4 @@ jobs:
           sha: ${{ inputs.gitopsRevision || github.sha }}
           status: ${{ inputs.runtimeContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
-          token: ${{ secrets.infrastructureToken || github.token }}
+          token: ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || github.token }}
