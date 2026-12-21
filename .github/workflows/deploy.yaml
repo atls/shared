@@ -11,6 +11,10 @@ on:
         description: Record a deployment when waiting for Flux
         type: boolean
         default: true
+      reportResult:
+        description: Return the Flux result in Verify mode
+        type: boolean
+        default: false
       url:
         description: Public URL of the deployed application
         type: string
@@ -48,6 +52,10 @@ on:
       infrastructureAppPrivateKey:
         description: GitHub App key used with infrastructureAppClientId
         required: false
+    outputs:
+      result:
+        description: "Opt-in Verify result: success, failure, or unverified"
+        value: ${{ jobs.verify.outputs.result }}
 
 permissions:
   statuses: read
@@ -65,6 +73,12 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}
     steps: &wait-for-flux
+      - name: Require an exact GitOps revision
+        if: inputs.reportResult && !inputs.recordDeployment
+        env:
+          REVISION: &status-revision ${{ inputs.gitopsRevision || github.sha }}
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+
       - name: Authorize reading ATLS Flux statuses
         if: inputs.infrastructure == 'atls/infrastructure' && inputs.infrastructureAppClientId != ''
         id: gitops-token
@@ -77,26 +91,68 @@ jobs:
           permission-statuses: read
 
       - name: Wait for migrations
+        id: migrations
         if: inputs.migrationContext != ''
+        continue-on-error: &report-result ${{ inputs.reportResult && !inputs.recordDeployment }}
         uses: cloudposse/github-action-wait-commit-status@968fc17eddf4d9f4f2203edb4c72814a1d8bc650 # v0.2.2
         with:
-          repository: ${{ inputs.infrastructure || github.repository }}
-          sha: ${{ inputs.gitopsRevision || github.sha }}
+          repository: &status-repository ${{ inputs.infrastructure || github.repository }}
+          sha: *status-revision
           status: ${{ inputs.migrationContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
           token: &status-token ${{ steps.gitops-token.outputs.token || secrets.infrastructureToken || ((inputs.infrastructure == '' || inputs.infrastructure == github.repository) && github.token) || '' }}
 
       - name: Wait for Flux
+        id: runtime
+        if: steps.migrations.outcome != 'failure'
+        continue-on-error: *report-result
         uses: cloudposse/github-action-wait-commit-status@968fc17eddf4d9f4f2203edb4c72814a1d8bc650 # v0.2.2
         with:
-          repository: ${{ inputs.infrastructure || github.repository }}
-          sha: ${{ inputs.gitopsRevision || github.sha }}
+          repository: *status-repository
+          sha: *status-revision
           status: ${{ inputs.runtimeContext }}
           check-retry-count: ${{ inputs.checkRetryCount }}
           token: *status-token
+
+      - name: Read the Flux status that did not pass
+        id: observed
+        if: >-
+          !cancelled() && inputs.reportResult && !inputs.recordDeployment &&
+          (steps.migrations.outcome == 'failure' || steps.runtime.outcome == 'failure')
+        continue-on-error: true
+        env:
+          GH_TOKEN: *status-token
+          REPOSITORY: *status-repository
+          REVISION: *status-revision
+          CONTEXT: ${{ steps.migrations.outcome == 'failure' && inputs.migrationContext || inputs.runtimeContext }}
+          STATUS_QUERY: >-
+            query($owner:String!,$name:String!,$revision:GitObjectID!,$context:String!){
+            repository(owner:$owner,name:$name){
+            object(oid:$revision){... on Commit{status{context(name:$context){state}}}}}}
+        run: >-
+          test -n "$GH_TOKEN" &&
+          observed_state=$(gh api graphql -f "query=$STATUS_QUERY"
+          -f "owner=${REPOSITORY%%/*}" -f "name=${REPOSITORY#*/}"
+          -f "revision=$REVISION" -f "context=$CONTEXT"
+          --jq '.data.repository.object.status.context.state // ""') &&
+          printf 'state=%s\n' "$observed_state" >> "$GITHUB_OUTPUT"
+
+      - name: Report the Flux result
+        id: result
+        if: inputs.reportResult && !inputs.recordDeployment
+        env:
+          RESULT: >-
+            ${{ steps.runtime.outcome == 'success' && 'success' ||
+              steps.observed.outcome == 'success' && contains(fromJSON('["FAILURE","ERROR"]'), steps.observed.outputs.state) &&
+              'failure' || 'unverified' }}
+        run: |
+          printf 'result=%s\n' "$RESULT" >> "$GITHUB_OUTPUT"
+          test "$RESULT" != unverified
 
   verify:
     if: ${{ !inputs.recordDeployment }}
     name: Verify ${{ inputs.componentPath || inputs.environment }}
     runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.result.outputs.result }}
     steps: *wait-for-flux
