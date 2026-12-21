@@ -125,16 +125,10 @@ jobs:
           REPOSITORY: *status-repository
           REVISION: *status-revision
           CONTEXT: ${{ steps.migrations.outcome == 'failure' && inputs.migrationContext || inputs.runtimeContext }}
-          STATUS_QUERY: >-
-            query($owner:String!,$name:String!,$revision:GitObjectID!,$context:String!){
-            repository(owner:$owner,name:$name){
-            object(oid:$revision){... on Commit{status{context(name:$context){state}}}}}}
         run: >-
           test -n "$GH_TOKEN" &&
-          observed_state=$(gh api graphql -f "query=$STATUS_QUERY"
-          -f "owner=${REPOSITORY%%/*}" -f "name=${REPOSITORY#*/}"
-          -f "revision=$REVISION" -f "context=$CONTEXT"
-          --jq '.data.repository.object.status.context.state // ""') &&
+          observed_state=$(gh api "repos/$REPOSITORY/commits/$REVISION/status?per_page=100"
+          --jq 'first(.statuses[] | select(.context == env.CONTEXT) | .state) // ""') &&
           printf 'state=%s\n' "$observed_state" >> "$GITHUB_OUTPUT"
 
       - name: Report the Flux result
@@ -143,7 +137,7 @@ jobs:
         env:
           RESULT: >-
             ${{ steps.runtime.outcome == 'success' && 'success' ||
-              steps.observed.outcome == 'success' && contains(fromJSON('["FAILURE","ERROR"]'), steps.observed.outputs.state) &&
+              steps.observed.outcome == 'success' && contains(fromJSON('["failure","error"]'), steps.observed.outputs.state) &&
               'failure' || 'unverified' }}
         run: |
           printf 'result=%s\n' "$RESULT" >> "$GITHUB_OUTPUT"
