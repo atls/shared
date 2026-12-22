@@ -106,6 +106,24 @@ jobs:
       gitHead: ${{ steps.semantic.outputs.new_release_git_head }}
       lastReleaseGitHead: ${{ steps.semantic.outputs.last_release_git_head }}
     steps:
+      - name: Set up Codex archive tools
+        if: >-
+          inputs.jetfire &&
+          github.workflow_ref == 'atls/codex/.github/workflows/release.yml@refs/heads/master'
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
+        env:
+          PIXI_HOME: ${{ runner.temp }}/codex-pixi
+          RATTLER_CACHE_DIR: ${{ runner.temp }}/codex-pixi-cache
+        with:
+          pixi-version: v0.87.0
+          pixi-bin-path: ${{ runner.temp }}/codex-pixi/bin/pixi
+          run-install: false
+          cache: false
+          global-cache: false
+          global-environments: |
+            --channel https://conda.anaconda.org/conda-forge zip=3.0=h7cc23a3_4
+            --channel https://conda.anaconda.org/conda-forge rsync=3.5.2=h5202861_2
+
       - name: Set up GitHub CLI
         if: inputs.jetfire
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
