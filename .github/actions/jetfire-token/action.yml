@@ -1,0 +1,34 @@
+name: Jetfire installation token
+description: Read a scoped Jetfire installation token from OpenBao
+
+inputs:
+  role:
+    description: OpenBao JWT role for this workflow
+    required: true
+  profile:
+    description: Fixed Jetfire profile granted by the role
+    required: true
+
+outputs:
+  token:
+    description: Installation token for the current job
+    value: ${{ steps.openbao.outputs.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc
+      id: openbao
+      with:
+        url: https://openbao.torinasakura.dev
+        method: jwt
+        path: github
+        role: ${{ inputs.role }}
+        jwtGithubAudience: openbao.torinasakura.dev
+        exportEnv: false
+        secrets: personal/jetfire/token/${{ inputs.profile }} token | token
+    - name: Require the scoped token
+      shell: bash
+      env:
+        JETFIRE_TOKEN: ${{ steps.openbao.outputs.token }}
+      run: test -n "$JETFIRE_TOKEN"
