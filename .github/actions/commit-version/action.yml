@@ -1,0 +1,52 @@
+name: Commit staged release changes
+description: Sign staged changes at the accepted master commit via ghcommit
+
+inputs:
+  message:
+    description: Commit message
+    required: true
+  token:
+    description: Scoped GitHub installation token
+    required: true
+
+outputs:
+  revision:
+    description: New signed commit SHA
+    value: ${{ steps.commit.outputs.revision }}
+
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
+      env:
+        MISE_CONFIG_DIR: ${{ runner.temp }}/mise-config
+        MISE_GLOBAL_CONFIG_FILE: ${{ github.workspace }}/mise.toml
+        MISE_SYSTEM_CONFIG_FILE: ${{ runner.temp }}/mise-system.toml
+        MISE_CEILING_PATHS: ${{ runner.temp }}
+      with:
+        version: 2026.9.0
+        working_directory: ${{ runner.temp }}
+        mise_dir: ${{ runner.temp }}/mise-data
+        install_args: aqua:planetscale/ghcommit@0.1.78
+        cache: false
+        add_shims_to_path: false
+        mise_toml: |
+          [tools]
+          "aqua:planetscale/ghcommit" = "0.1.78"
+
+    - id: commit
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        COMMIT_MESSAGE: ${{ inputs.message }}
+      run: |
+        git diff --cached --quiet && exit 0
+        mapfile -d '' -t additions < <(git diff --cached --name-only --no-renames --line-prefix=--add= -z --diff-filter=AMT)
+        mapfile -d '' -t deletions < <(git diff --cached --name-only --no-renames --line-prefix=--delete= -z --diff-filter=D)
+        result=$(ghcommit --repository "$GITHUB_REPOSITORY" --branch master --sha "$GITHUB_SHA" --message "$COMMIT_MESSAGE" "${additions[@]}" "${deletions[@]}" 2>&1) || {
+          echo "::error::GitHub rejected the signed commit on the accepted master revision."
+          exit 1
+        }
+        revision=${result##*/}
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
