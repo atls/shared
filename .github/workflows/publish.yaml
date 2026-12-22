@@ -8,8 +8,12 @@ on:
         default: '24'
         required: false
         type: string
+      jetfire:
+        description: Read a repository-scoped token from OpenBao
+        type: boolean
+        default: false
       clientId:
-        required: true
+        required: false
         type: string
         description: GitHub App client ID for committing changes
       registryServer:
@@ -24,7 +28,7 @@ on:
         default: public
     secrets:
       appPrivateKey:
-        required: true
+        required: false
       npmAuthToken:
         required: false
 
@@ -36,26 +40,49 @@ concurrency:
 jobs:
   publish:
     name: Publish packages
+    if: >-
+      !inputs.jetfire ||
+      (github.ref == 'refs/heads/master' &&
+       github.event_name == 'push' &&
+       !contains(fromJSON('[174092099,370897309]'), fromJSON(github.actor_id)) &&
+       contains(fromJSON('[
+         "atls/auth/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/common/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/figma/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/grpc/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/hyperion/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/mikro-orm/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/nestjs/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/nextjs/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/protobuf/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/ql/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/react-native/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/reactjs/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/rpc/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/services/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/skills/.github/workflows/publish.yml@refs/heads/master",
+         "atls/typeorm/.github/workflows/publish-npm.yaml@refs/heads/master",
+         "atls/utils/.github/workflows/publish-npm.yaml@refs/heads/master"
+       ]'), github.workflow_ref))
     runs-on: ubuntu-latest
     env:
-      RELEASE_BASE: ${{ github.event.pull_request.base.sha }}
+      RELEASE_BASE: ${{ inputs.jetfire && github.event.before || github.event.pull_request.base.sha }}
     outputs:
       packages: ${{ steps.packages.outputs.packages }}
-      target: ${{ steps.commit.outputs.commit-hash || github.event.pull_request.merge_commit_sha }}
+      acceptedCaller: ${{ inputs.jetfire && github.workflow_ref || '' }}
+      target: ${{ steps.commit.outputs.commit-hash || (inputs.jetfire && github.sha) || github.event.pull_request.merge_commit_sha }}
 
     steps:
-      - uses: actions/create-github-app-token@v3.2.0
-        id: app-token
-        with:
-          client-id: ${{ inputs.clientId }}
-          private-key: ${{ secrets.appPrivateKey }}
-
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: master
-          token: ${{ steps.app-token.outputs.token }}
+          ref: ${{ inputs.jetfire && github.sha || 'master' }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the push base
+        if: inputs.jetfire
+        run: git merge-base --is-ancestor "$RELEASE_BASE" "$GITHUB_SHA"
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -78,6 +105,13 @@ jobs:
           packages=$(yarn workspaces list --json --since="$RELEASE_BASE" --no-private | jq -sc .)
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/create-github-app-token@v3.2.0
+        id: app-token
+        if: ${{ !inputs.jetfire }}
+        with:
+          client-id: ${{ inputs.clientId }}
+          private-key: ${{ secrets.appPrivateKey }}
+
       - name: Publish packages
         run: yarn workspaces foreach --since="$RELEASE_BASE" -t --no-private npm publish --tolerate-republish --access "$PACKAGE_ACCESS"
         env:
@@ -88,6 +122,7 @@ jobs:
 
       - name: Commit versions
         id: commit
+        if: ${{ !inputs.jetfire }}
         uses: planetscale/ghcommit-action@v0.2.20
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -97,27 +132,85 @@ jobs:
           commit_message: 'chore(release): publish workspace versions'
           file_pattern: '*.json *.yaml *.yml *.lock .pnp.cjs .pnp.loader.mjs'
 
-  releases:
+      - name: Prepare the version changes
+        if: inputs.jetfire
+        run: |
+          paths="$RUNNER_TEMP/version-paths"
+          git ls-files -m -o --exclude-standard -z -- '*.json' '*.yaml' '*.yml' '*.lock' .pnp.cjs .pnp.loader.mjs > "$paths"
+          if [ -s "$paths" ]; then
+            git --literal-pathspecs add -A --pathspec-from-file=- --pathspec-file-nul < "$paths"
+          fi
+          git diff --cached --binary > "$RUNNER_TEMP/versions.patch"
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.jetfire
+        with:
+          name: release-versions
+          path: ${{ runner.temp }}/versions.patch
+          if-no-files-found: error
+
+  commit:
     needs: publish
-    if: needs.publish.outputs.packages != '[]'
+    if: >-
+      inputs.jetfire && needs.publish.result == 'success' &&
+      needs.publish.outputs.acceptedCaller == github.workflow_ref &&
+      github.ref == 'refs/heads/master' && github.event_name == 'push'
+    runs-on:
+      group: atls-publish
+      labels: atls-publish
+    outputs:
+      revision: ${{ steps.commit.outputs.revision || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-versions
+          path: ${{ runner.temp }}
+
+      - name: Stage accepted version changes
+        run: |
+          if [ -s "$RUNNER_TEMP/versions.patch" ]; then
+            git apply --index "$RUNNER_TEMP/versions.patch"
+          fi
+
+      - name: Read Jetfire token
+        uses: atls/shared/.github/actions/jetfire-token@master
+        id: jetfire
+        with: &jetfire-auth
+          role: atls-jetfire-publish-${{ github.event.repository.name }}
+          profile: publish-${{ github.event.repository.name }}
+
+      - name: Commit versions
+        id: commit
+        uses: atls/shared/.github/actions/commit-version@master
+        with:
+          token: ${{ steps.jetfire.outputs.token }}
+          message: 'chore(release): publish workspace versions'
+
+  releases:
+    needs: [publish, commit]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.packages != '[]' &&
+      (!inputs.jetfire || (needs.commit.result == 'success' &&
+        needs.publish.outputs.acceptedCaller == github.workflow_ref &&
+        github.ref == 'refs/heads/master' && github.event_name == 'push'))
     name: Release ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.jetfire && '{"group":"atls-publish","labels":"atls-publish"}' || '"ubuntu-latest"') }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.publish.outputs.packages) }}
 
     steps:
-      - uses: actions/create-github-app-token@v3.2.0
-        id: app-token
-        with:
-          client-id: ${{ inputs.clientId }}
-          private-key: ${{ secrets.appPrivateKey }}
-
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.publish.outputs.target }}
+          ref: ${{ needs.commit.outputs.revision || needs.publish.outputs.target }}
+          persist-credentials: false
 
       - name: Package version
         id: version
@@ -127,11 +220,45 @@ jobs:
           version=$(jq -er .version "$PACKAGE_DIR/package.json")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/create-github-app-token@v3.2.0
+        id: app-token
+        if: ${{ !inputs.jetfire }}
+        with:
+          client-id: ${{ inputs.clientId }}
+          private-key: ${{ secrets.appPrivateKey }}
+
+      - name: Read Jetfire token
+        uses: atls/shared/.github/actions/jetfire-token@master
+        id: jetfire
+        if: inputs.jetfire
+        with: *jetfire-auth
+
       - name: Create GitHub release
+        id: release
         uses: ncipollo/release-action@v1.21.0
         with:
           tag: ${{ matrix.name }}@${{ steps.version.outputs.version }}
-          commit: ${{ needs.publish.outputs.target }}
+          commit: ${{ needs.commit.outputs.revision || needs.publish.outputs.target }}
           generateReleaseNotes: true
           skipIfReleaseExists: true
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
+
+      - name: Read the skill notification token
+        if: &notify-skill >-
+          inputs.jetfire && steps.release.outputs.id != '' &&
+          github.workflow_ref == 'atls/skills/.github/workflows/publish.yml@refs/heads/master' &&
+          (matrix.name == '@atls/skill-model-fit' || matrix.name == '@atls/skill-dsm')
+        uses: atls/shared/.github/actions/jetfire-token@master
+        id: notify
+        with:
+          role: atls-jetfire-notify-${{ matrix.name == '@atls/skill-model-fit' && 'codex' || 'widget' }}
+          profile: notify-${{ matrix.name == '@atls/skill-model-fit' && 'codex' || 'widget' }}
+
+      - name: Notify the skill consumer
+        if: *notify-skill
+        uses: peter-evans/repository-dispatch@v4
+        with:
+          token: ${{ steps.notify.outputs.token }}
+          repository: atls/${{ matrix.name == '@atls/skill-model-fit' && 'codex' || 'widget' }}
+          event-type: skill-package-updated
+          client-payload: ${{ format('{{"tag":{0},"version":{1}}}', toJSON(format('{0}@{1}', matrix.name, steps.version.outputs.version)), toJSON(steps.version.outputs.version)) }}
