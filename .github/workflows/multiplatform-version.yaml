@@ -1,5 +1,3 @@
-# action uses codfish/semantic-release-action and for correct work needs .releaserc.yml in project root with @semantic-release/exec + prepareCmd on config for correct bump work.
-
 name: Reusable version bump
 
 on:
@@ -30,12 +28,14 @@ on:
 jobs:
   run:
     if: >-
-      !inputs.jetfire ||
+      (!inputs.jetfire && github.repository_id != '958860520') ||
       (github.repository_id == '958860520' &&
        github.workflow_ref == 'atls/kmp/.github/workflows/version.yml@refs/heads/master' &&
        github.ref == 'refs/heads/master' &&
        (github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'push' && !contains(fromJSON('[174092099,370897309]'), fromJSON(github.actor_id)))))
+    env:
+      KMP_VERSION_PR: ${{ github.repository_id == '958860520' }}
     runs-on: ${{ fromJSON(inputs.jetfire && '{"group":"atls-publish","labels":"atls-publish"}' || '"ubuntu-latest"') }}
 
     steps:
@@ -75,64 +75,83 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.jetfire && github.sha || '' }}
+          ref: ${{ (inputs.jetfire || github.repository_id == '958860520') && github.sha || '' }}
           token: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
           fetch-depth: 0
-          persist-credentials: ${{ !inputs.jetfire }}
+          persist-credentials: ${{ !inputs.jetfire && github.repository_id != '958860520' }}
 
-      - uses: codfish/semantic-release-action@v4
-        id: semanticReleaseStep
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Check the published version baseline
+        if: env.KMP_VERSION_PR == 'true'
+        shell: bash
+        run: |
+          if ! jq -e 'all(.plugins[]; (if type == "array" then .[0] else . end) != "@semantic-release/git")' .releaserc.json >/dev/null; then
+            echo "::error::KMP must use .releaserc.json and the version preparation hook without @semantic-release/git."
+            exit 1
+          fi
+          current=$(sed -n 's/^VERSION_NAME=//p' version.properties)
+          tag=$(git tag --merged "$GITHUB_SHA" -l 'v*' --sort=-version:refname |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found=1 }')
+          if [ -n "$tag" ] && [ "$current" != "${tag#v}" ]; then
+            echo "::error::version.properties ($current) differs from the latest release tag ($tag). Reconcile that release before proposing another bump."
+            exit 1
+          fi
+
+      - uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        id: semantic-release
         env:
           GH_TOKEN: >-
             ${{ steps.jetfire.outputs.token ||
                 (!inputs.jetfire && (secrets.githubToken || steps.app-token.outputs.token || secrets.GITHUB_TOKEN)) }}
-          GIT_CONFIG_COUNT: ${{ inputs.jetfire && '1' || '0' }}
+          GIT_CONFIG_COUNT: ${{ (inputs.jetfire || github.repository_id == '958860520') && '1' || '0' }}
           GIT_CONFIG_KEY_0: credential.https://github.com.helper
           GIT_CONFIG_VALUE_0: '!gh auth git-credential'
         with:
-          additional-packages: |
-            ['@semantic-release/git', '@semantic-release/exec']
+          semantic_version: '25.0.9'
+          working_directory: ${{ github.workspace }}
+          extra_plugins: |
+            conventional-changelog-conventionalcommits@9.3.1
+            @semantic-release/exec@7.1.0
+            ${{ env.KMP_VERSION_PR != 'true' && '@semantic-release/git@10.0.1' || '' }}
 
-      - name: Debug git diff
-        run: |
-          git diff
-
-      - name: Check release published
-        shell: bash
+      - name: Cancel legacy run without a release
+        if: env.KMP_VERSION_PR != 'true' && steps.semantic-release.outputs.new_release_published != 'true'
         env:
           GH_TOKEN: ${{ secrets.githubToken || secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "${NEW_RELEASE_PUBLISHED}" != "true" ]; then
-            echo "New release not published, cancel workflow"
-            gh run cancel ${{ github.run_id }}
-          fi
+        run: gh run cancel "$GITHUB_RUN_ID"
 
-      - name: Debug git diff
+      - name: Check version changes
         id: git_diff
+        shell: bash
         run: |
           git diff --quiet || echo "has_changes=true" >> "$GITHUB_OUTPUT"
 
       - uses: atls/shared/.github/actions/release/prepare-pr@master
-        if: ${{ !inputs.jetfire && steps.git_diff.outputs.has_changes == 'true' }}
+        if: ${{ !inputs.jetfire && env.KMP_VERSION_PR != 'true' && steps.semantic-release.outputs.new_release_published == 'true' && steps.git_diff.outputs.has_changes == 'true' }}
         with:
           reviewerUsername: ${{ inputs.reviewerUsername }}
           githubToken: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
-          releaseVersion: ${{ steps.semanticReleaseStep.outputs.release-version }}
+          releaseVersion: ${{ steps.semantic-release.outputs.new_release_version }}
 
       - uses: atls/shared/.github/actions/github/pull-request/get-last-author@master
         id: last-author
-        if: inputs.jetfire && steps.git_diff.outputs.has_changes == 'true'
+        if: env.KMP_VERSION_PR == 'true' && steps.semantic-release.outputs.new_release_published == 'true' && steps.git_diff.outputs.has_changes == 'true'
         with:
-          githubToken: ${{ steps.jetfire.outputs.token }}
+          githubToken: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
 
       - uses: peter-evans/create-pull-request@v8
-        if: inputs.jetfire && steps.git_diff.outputs.has_changes == 'true'
+        id: version-pr
+        if: env.KMP_VERSION_PR == 'true' && steps.semantic-release.outputs.new_release_published == 'true' && steps.git_diff.outputs.has_changes == 'true'
         with:
-          token: ${{ steps.jetfire.outputs.token }}
-          branch: release/${{ steps.semanticReleaseStep.outputs.release-version }}
+          token: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
+          branch: release/${{ steps.semantic-release.outputs.new_release_version }}
           base: master
+          add-paths: version.properties
           commit-message: 'feat(release): version'
-          title: 'Bump version to ${{ steps.semanticReleaseStep.outputs.release-version }}'
+          title: 'Bump version to ${{ steps.semantic-release.outputs.new_release_version }}'
           body: 'Automated version bump'
           assignees: ${{ steps.last-author.outputs.lastPrAuthor }}
           reviewers: ${{ inputs.reviewerUsername }}
