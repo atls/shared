@@ -15,9 +15,13 @@ on:
         description: Public Yarn workspace package name for npm mode
         required: false
         type: string
+      jetfire:
+        description: Read a repository-scoped token from OpenBao
+        type: boolean
+        default: false
       clientId:
         description: GitHub App client ID
-        required: true
+        required: false
         type: string
       node-version-file:
         description: Project file declaring Node version
@@ -77,33 +81,72 @@ on:
         value: ${{ jobs.release.outputs.lastReleaseGitHead }}
     secrets:
       appPrivateKey:
-        required: true
+        required: false
       npmAuthToken:
         required: false
 
 jobs:
   release:
     name: Release
-    runs-on: ubuntu-latest
+    if: >-
+      !inputs.jetfire ||
+      (github.ref == 'refs/heads/master' &&
+       ((github.workflow_ref == 'atls/serenity/.github/workflows/publish-image.yaml@refs/heads/master' &&
+         github.event_name == 'workflow_dispatch') ||
+        (contains(fromJSON('[
+           "atls/codex/.github/workflows/release.yml@refs/heads/master",
+           "atls/raijin/.github/workflows/publish.yaml@refs/heads/master"
+         ]'), github.workflow_ref) &&
+         (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && !contains(fromJSON('[174092099,370897309]'), fromJSON(github.actor_id)))))))
+    runs-on: ${{ fromJSON(inputs.jetfire && '{"group":"atls-publish","labels":"atls-publish"}' || '"ubuntu-latest"') }}
     outputs:
       version: ${{ steps.semantic.outputs.new_release_version }}
       channel: ${{ steps.semantic.outputs.new_release_channel }}
       gitHead: ${{ steps.semantic.outputs.new_release_git_head }}
       lastReleaseGitHead: ${{ steps.semantic.outputs.last_release_git_head }}
     steps:
+      - name: Set up GitHub CLI
+        if: inputs.jetfire
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
+        env:
+          MISE_CONFIG_DIR: ${{ runner.temp }}/mise-config
+          MISE_GLOBAL_CONFIG_FILE: ${{ github.workspace }}/mise.toml
+          MISE_SYSTEM_CONFIG_FILE: ${{ runner.temp }}/mise-system.toml
+          MISE_CEILING_PATHS: ${{ runner.temp }}
+        with:
+          version: 2026.9.0
+          working_directory: ${{ runner.temp }}
+          mise_dir: ${{ runner.temp }}/mise-data
+          install_args: gh@2.108.0
+          cache: false
+          add_shims_to_path: false
+          mise_toml: |
+            [tools]
+            gh = "2.108.0"
       - name: Create GitHub App token
         uses: actions/create-github-app-token@v3.2.0
         id: app-token
+        if: ${{ !inputs.jetfire }}
         with:
           client-id: ${{ inputs.clientId }}
           private-key: ${{ secrets.appPrivateKey }}
+
+      - name: Read Jetfire token
+        uses: atls/shared/.github/actions/jetfire-token@master
+        id: jetfire
+        if: inputs.jetfire
+        with:
+          role: atls-jetfire-publish-${{ github.event.repository.name }}
+          profile: publish-${{ github.event.repository.name }}
 
       - name: Checkout accepted revision
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
           fetch-depth: 0
+          persist-credentials: ${{ !inputs.jetfire }}
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -116,6 +159,10 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
           enable-cache: false
+
+      - name: Enable Corepack
+        if: inputs.jetfire && inputs.mode == 'npm'
+        run: corepack enable
 
       - name: Install
         if: inputs.mode == 'npm'
@@ -133,7 +180,11 @@ jobs:
           assetName: ${{ inputs.assetName }}
           dryRun: ${{ inputs.dryRun }}
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
+          GH_TOKEN: ${{ steps.jetfire.outputs.token }}
+          GIT_CONFIG_COUNT: ${{ inputs.jetfire && '1' || '0' }}
+          GIT_CONFIG_KEY_0: credential.https://github.com.helper
+          GIT_CONFIG_VALUE_0: '!gh auth git-credential'
           GITHUB_PACKAGES_TOKEN: ${{ github.token }}
           NPM_TOKEN: ${{ secrets.npmAuthToken }}
 
@@ -151,7 +202,11 @@ jobs:
             @semantic-release/git@10.0.1
             @semantic-release/github@12.0.9
         env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.jetfire.outputs.token || (!inputs.jetfire && steps.app-token.outputs.token) }}
+          GH_TOKEN: ${{ steps.jetfire.outputs.token }}
+          GIT_CONFIG_COUNT: ${{ inputs.jetfire && '1' || '0' }}
+          GIT_CONFIG_KEY_0: credential.https://github.com.helper
+          GIT_CONFIG_VALUE_0: '!gh auth git-credential'
           SEMANTIC_RELEASE_DRY_RUN: ${{ inputs.dryRun }}
           SEMANTIC_RELEASE_EXPECTED_VERSION: ${{ inputs.expectedVersion }}
           SEMANTIC_RELEASE_EXPECTED_GIT_HEAD: ${{ inputs.expectedGitHead }}
