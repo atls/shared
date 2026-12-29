@@ -7,6 +7,10 @@ on:
         description: Return published image references for ordinary pushes with a non-secret project
         type: boolean
         default: false
+      deferLatest:
+        description: Promote latest after one versioned image is published and its digest is collected
+        type: boolean
+        default: false
       targets:
         description: JSON image targets with workspace, imageName, pathsInclude and pathsExclude; enables release mode
         type: string
@@ -121,6 +125,14 @@ jobs:
       accepted: ${{ steps.accept.outputs.accepted }}
       artifactPrefix: ${{ steps.export.outputs.prefix }}
     steps:
+      - name: Reject unsupported deferred publication
+        if: >-
+          inputs.deferLatest &&
+          (github.ref != 'refs/heads/master' ||
+          (github.event_name != 'push' && github.event_name != 'workflow_dispatch') ||
+          !inputs.publish || !inputs.exportImages || inputs.targets != '')
+        run: exit 1
+
       - name: Isolate published images for this workflow call
         if: inputs.publish && inputs.targets == '' && inputs.exportImages
         id: export
@@ -154,6 +166,12 @@ jobs:
           targets: ${{ inputs.targets }}
           include: ${{ inputs.include }}
           exclude: ${{ inputs.exclude }}
+
+      - name: Require a single image for deferred latest
+        if: inputs.deferLatest
+        env:
+          MATRIX: ${{ steps.targets.outputs.matrix }}
+        run: jq -e 'type == "array" and length == 1' <<< "$MATRIX"
 
   publish:
     needs: select
@@ -228,7 +246,7 @@ jobs:
           operation: build
           exportImage: ${{ inputs.exportImages }}
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
-          latestImage: ${{ fromJSON(steps.metadata.outputs.json).tags[1] }}
+          latestImage: ${{ !inputs.deferLatest && fromJSON(steps.metadata.outputs.json).tags[1] || '' }}
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
           buildpack: ${{ inputs.buildpack }}
@@ -337,6 +355,36 @@ jobs:
         with:
           matrix: ${{ needs.select.outputs.matrix }}
           directory: ${{ runner.temp }}/published-images
+
+  promote-latest:
+    needs: published
+    if: inputs.deferLatest && needs.published.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ fromJSON(needs.published.outputs.images)[0].image }}
+    steps:
+      - name: Login to registry
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ${{ inputs.registryURL }}
+          username: ${{ inputs.registryUser }}
+          password: ${{ secrets.registryKey }}
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4.0.0
+
+      - name: Promote the published digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="${IMAGE%@*}:latest"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$GITHUB_SHA"
+          docker buildx imagetools create --prefer-index=false --tag "$latest" "$IMAGE"
+          test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$latest")" = "${IMAGE##*@}"
 
   release:
     needs: [select, publish]
