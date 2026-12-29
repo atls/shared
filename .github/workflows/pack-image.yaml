@@ -360,9 +360,6 @@ jobs:
     needs: published
     if: inputs.deferLatest && needs.published.result == 'success'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     env:
       IMAGE: ${{ fromJSON(needs.published.outputs.images)[0].image }}
     steps:
