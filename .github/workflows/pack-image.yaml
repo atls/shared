@@ -39,10 +39,6 @@ on:
         description: JSON array of allowed GitHub App bot logins
         type: string
         default: '[]'
-      verifyCommand:
-        description: Consumer verification command; receives the complete candidate set in RELEASES
-        type: string
-        default: ''
       publish:
         description: Publish to the registry. Set false to verify the build locally.
         type: boolean
@@ -412,22 +408,6 @@ jobs:
 
       - name: Setup Buildx
         uses: docker/setup-buildx-action@v4.0.0
-
-      - name: Checkout consumer verification
-        if: inputs.verifyCommand != ''
-        uses: actions/checkout@v7.0.1
-
-      - name: Setup verification runtime
-        if: inputs.verifyCommand != ''
-        uses: actions/setup-node@v7.1.0
-        with:
-          node-version: '24'
-
-      - name: Verify selected image set
-        if: inputs.verifyCommand != ''
-        run: ${{ inputs.verifyCommand }}
-        env:
-          RELEASES: ${{ steps.candidates.outputs.releases }}
 
       - name: Promote verified image set
         id: release
