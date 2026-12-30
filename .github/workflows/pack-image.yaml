@@ -71,6 +71,10 @@ on:
         description: Exact Yarn workspace name to build on a native Linux ARM64 runner
         required: false
         type: string
+      sentryReleaseWorkspace:
+        description: Exact workspace that embeds the checkout SHA as SENTRY_RELEASE on Linux x64 with the default Yarn buildpack
+        type: string
+        default: ''
       tagPolicy:
         description: Revision or timestamp tag policy
         default: hash-timestamp
@@ -178,16 +182,28 @@ jobs:
       max-parallel: 2
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix) }}
+    env:
+      EMBED_SENTRY_RELEASE: ${{ inputs.sentryReleaseWorkspace != '' && matrix.workspace == inputs.sentryReleaseWorkspace }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
 
       - name: Resolve application revision
         id: application
+        env:
+          YARN_BUILDPACK: ${{ inputs.buildpack }}
         run: |
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$GITHUB_SHA"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          if [ "$EMBED_SENTRY_RELEASE" = true ]; then
+            test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+            if [ "$YARN_BUILDPACK" != ghcr.io/atls/buildpack-yarn-workspace:latest ]; then
+              echo '::error::sentryReleaseWorkspace requires the default Yarn buildpack'
+              exit 1
+            fi
+            printf 'sentryEnv<<EOF\n\nBPE_DEFAULT_SENTRY_RELEASE=%s\nEOF\n' "$revision" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Require a public image reference for export
         if: inputs.publish && inputs.targets == '' && inputs.exportImages
@@ -245,14 +261,20 @@ jobs:
           latestImage: ${{ !inputs.deferLatest && fromJSON(steps.metadata.outputs.json).tags[1] || '' }}
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
-          buildpack: ${{ inputs.buildpack }}
+          buildpack: &workspace-buildpack ${{
+            env.EMBED_SENTRY_RELEASE == 'true'
+            && format('{0},{1}',
+              'ghcr.io/atls/buildpack-yarn-workspace@sha256:e587b5b8040263520387a7852d716347fbc57c4e63817e6729670be9bfea3b99',
+              'docker.io/paketobuildpacks/environment-variables@sha256:70eceb5750a5eaa7102e3b08d1ed1fb7940c62978f281c89a092dbc885621ccb')
+            || inputs.buildpack }}
           source: ${{ github.server_url }}/${{ github.repository }}
           revision: ${{ steps.application.outputs.revision }}
           trustExtraBuildpacks: &trust-yarn ${{
-            (inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:latest'
+            env.EMBED_SENTRY_RELEASE != 'true'
+            && (inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:latest'
             || inputs.buildpack == 'ghcr.io/atls/buildpack-yarn-workspace:2.0.1')
             && inputs.lifecycleImage == '' && !contains(secrets.buildEnv, 'BP_REQUIRE') }}
-          buildEnv: ${{ secrets.buildEnv }}
+          buildEnv: &workspace-build-env ${{ format('{0}{1}', secrets.buildEnv, steps.application.outputs.sentryEnv) }}
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -285,15 +307,17 @@ jobs:
           image: ${{ inputs.registryURL }}/${{ inputs.project }}/${{ inputs.imageNamePrefix }}${{ matrix.imageName }}:verify
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
-          buildpack: ${{ inputs.buildpack }}
+          buildpack: *workspace-buildpack
           source: ${{ github.server_url }}/${{ github.repository }}
           revision: ${{ steps.application.outputs.revision }}
           trustExtraBuildpacks: *trust-yarn
           publish: 'false'
           buildEnv: ${{
-            ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
-            && secrets.buildEnv || '' }}
+            format('{0}{1}',
+              ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+              || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+              && secrets.buildEnv || '',
+              steps.application.outputs.sentryEnv) }}
         env:
           SKILLS_NPM_TOKEN: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.token || '' }}
 
@@ -309,11 +333,11 @@ jobs:
           stableLatest: ${{ inputs.stableLatest }}
           workspace: ${{ matrix.workspace }}
           builder: ${{ inputs.builder }}
-          buildpack: ${{ inputs.buildpack }}
+          buildpack: *workspace-buildpack
           source: ${{ github.server_url }}/${{ github.repository }}
           revision: ${{ steps.application.outputs.revision }}
           trustExtraBuildpacks: *trust-yarn
-          buildEnv: ${{ secrets.buildEnv }}
+          buildEnv: *workspace-build-env
         env:
           SKILLS_NPM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
