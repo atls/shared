@@ -71,6 +71,10 @@ on:
         description: Exact Yarn workspace name to build on a native Linux ARM64 runner
         required: false
         type: string
+      orderedArm64Tag:
+        description: Publish an ordered OCI tag for the selected ARM64 workspace on master
+        type: boolean
+        default: false
       tagPolicy:
         description: Revision or timestamp tag policy
         default: hash-timestamp
@@ -248,7 +252,10 @@ jobs:
         uses: atls/buildpacks/images@latest
         with:
           operation: build
-          exportImage: ${{ inputs.exportImages }}
+          exportImage: >-
+            ${{ inputs.exportImages || (inputs.orderedArm64Tag &&
+              github.ref == 'refs/heads/master' && github.run_attempt <= 51 && runner.arch == 'ARM64' &&
+              matrix.workspace == inputs.arm64Workspace) }}
           image: ${{ fromJSON(steps.metadata.outputs.json).tags[0] }}
           latestImage: ${{ !inputs.deferLatest && fromJSON(steps.metadata.outputs.json).tags[1] || '' }}
           workspace: ${{ matrix.workspace }}
@@ -264,6 +271,19 @@ jobs:
           buildEnv: &workspace-build-env ${{ format('{0}{1}', env.PACK_OVERRIDE != 'true' && secrets.buildEnv || '', env.WORKSPACE_BUILD_ENV) }}
         env:
           SKILLS_NPM_TOKEN: &publish-npm-token ${{ env.PACK_OVERRIDE != 'true' && secrets.GITHUB_TOKEN || '' }}
+
+      - name: Publish ordered ARM64 tag
+        if: >-
+          inputs.publish && inputs.targets == '' && inputs.orderedArm64Tag &&
+          github.ref == 'refs/heads/master' && github.run_attempt <= 51 && runner.arch == 'ARM64' &&
+          matrix.workspace == inputs.arm64Workspace
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          REVISION: ${{ steps.application.outputs.revision }}
+        run: >-
+          docker buildx imagetools create --prefer-index=false
+          --tag "${IMAGE%@*}:arm64-$((GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))-${REVISION}"
+          "$IMAGE"
 
       - name: Record the published workspace
         if: inputs.publish && inputs.targets == '' && inputs.exportImages
