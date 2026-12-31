@@ -175,10 +175,6 @@ jobs:
           python-version: ${{ inputs.python-version }}
           enable-cache: false
 
-      - name: Enable Corepack
-        if: inputs.mode == 'npm' && (inputs.jetfire || inputs.clientId == '')
-        run: corepack enable
-
       - name: Install
         if: inputs.mode == 'npm'
         run: yarn install --immutable --inline-builds
