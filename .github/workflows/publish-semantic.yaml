@@ -93,10 +93,7 @@ jobs:
       (github.ref == 'refs/heads/master' &&
        ((github.workflow_ref == 'atls/serenity/.github/workflows/publish-image.yaml@refs/heads/master' &&
          github.event_name == 'workflow_dispatch') ||
-        (contains(fromJSON('[
-           "atls/codex/.github/workflows/release.yml@refs/heads/master",
-           "atls/raijin/.github/workflows/publish.yaml@refs/heads/master"
-         ]'), github.workflow_ref) &&
+        (github.workflow_ref == 'atls/codex/.github/workflows/release.yml@refs/heads/master' &&
          (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'push' && !contains(fromJSON('[174092099,370897309]'), fromJSON(github.actor_id)))))))
     runs-on: ${{ fromJSON(inputs.jetfire && '{"group":"atls-publish","labels":"atls-publish"}' || '"ubuntu-latest"') }}
