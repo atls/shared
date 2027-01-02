@@ -1,5 +1,5 @@
 name: Verify image candidate
-description: Verify the candidate architecture and persist its digest for set promotion
+description: Verify the candidate and persist its digest for set promotion
 inputs:
   release:
     description: Opaque Buildpacks candidate release record
@@ -7,6 +7,16 @@ inputs:
   workspace:
     description: Selected workspace
     required: true
+  verify-labels:
+    description: Require the expected OCI revision and version
+    required: false
+    default: 'false'
+  expected-revision:
+    description: Expected OCI source revision when verifying release labels
+    required: false
+  expected-version:
+    description: Expected OCI and release record version when verifying release labels
+    required: false
 runs:
   using: node24
   main: index.mjs
