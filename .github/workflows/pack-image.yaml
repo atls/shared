@@ -91,7 +91,7 @@ on:
         required: false
         type: string
       workspaceBuilds:
-        description: JSON map of Yarn workspaces to buildpack and public buildEnv overrides
+        description: JSON map of Yarn workspaces to buildpack, public buildEnv, and verifyReleaseLabels overrides
         type: string
         default: '{}'
       lifecycleImage:
@@ -190,6 +190,7 @@ jobs:
       PACK_OVERRIDE: ${{ fromJSON(inputs.workspaceBuilds)[matrix.workspace] != null }}
       WORKSPACE_BUILDPACK: ${{ fromJSON(inputs.workspaceBuilds)[matrix.workspace].buildpack || inputs.buildpack }}
       WORKSPACE_BUILD_ENV: ${{ fromJSON(inputs.workspaceBuilds)[matrix.workspace].buildEnv || '' }}
+      VERIFY_RELEASE_LABELS: ${{ fromJSON(inputs.workspaceBuilds)[matrix.workspace].verifyReleaseLabels == true }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -355,6 +356,9 @@ jobs:
         with:
           release: ${{ steps.candidate.outputs.release }}
           workspace: ${{ matrix.workspace }}
+          verify-labels: ${{ env.VERIFY_RELEASE_LABELS }}
+          expected-revision: ${{ env.VERIFY_RELEASE_LABELS == 'true' && steps.application.outputs.revision || '' }}
+          expected-version: ${{ env.VERIFY_RELEASE_LABELS == 'true' && inputs.releaseVersion || '' }}
 
       - name: Store verified candidate
         if: inputs.publish && inputs.targets != ''
